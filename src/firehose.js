@@ -4,6 +4,123 @@ import { toXml, xmlParser } from "./xml"
 
 const logger = createLogger("firehose")
 
+const MAX_UINT32 = 0xffffffffn;
+
+/**
+ * @param {string} valuePart
+ * @returns {string | null}
+ */
+function parseUint32Serial(valuePart) {
+  /** @type {bigint | null} */
+  let value = null;
+
+  const decAndHexMatch = valuePart.match(/^(\d+)\s*\(\s*0x([0-9a-f]+)\s*\)$/i);
+  if (decAndHexMatch) {
+    const dec = BigInt(decAndHexMatch[1]);
+    const hex = BigInt(`0x${decAndHexMatch[2]}`);
+    if (dec <= MAX_UINT32 && hex <= MAX_UINT32 && dec === hex) {
+      value = dec;
+    }
+  } else {
+    const hexOnlyMatch = valuePart.match(/^0x([0-9a-f]+)$/i);
+    if (hexOnlyMatch) {
+      const hex = BigInt(`0x${hexOnlyMatch[1]}`);
+      if (hex <= MAX_UINT32) {
+        value = hex;
+      }
+    } else {
+      const decOnlyMatch = valuePart.match(/^(\d+)$/);
+      if (decOnlyMatch) {
+        const dec = BigInt(decOnlyMatch[1]);
+        if (dec <= MAX_UINT32) {
+          value = dec;
+        }
+      }
+    }
+  }
+
+  if (value === null) {
+    return null;
+  }
+  return `0x${Number(value).toString(16).padStart(8, "0")}`;
+}
+
+/**
+ * @param {string[]} logs
+ * @returns {{ serial: string | null, supportedFunctions: string[] | null }}
+ */
+export function parseConfigureLogs(logs) {
+  /** @type {string | null} */
+  let serial = null;
+  /** @type {string[] | null} */
+  let supportedFunctions = null;
+
+  let inSupportedFunctions = false;
+  /** @type {number | null} */
+  let expectedStartCount = null;
+  /** @type {string[]} */
+  let collectedFunctions = [];
+
+  for (const rawLine of logs) {
+    const line = rawLine.trim().replace(/^(?:INFO|ERROR):\s*/i, "").trim();
+
+    const startMatch = line.match(/^Supported Functions(?:\s*\((\d+)\))?\s*:$/i);
+    if (startMatch) {
+      inSupportedFunctions = true;
+      expectedStartCount = startMatch[1] !== undefined ? Number(startMatch[1]) : null;
+      collectedFunctions = [];
+      continue;
+    }
+
+    const serialMatch = line.match(/^Chip serial num:\s*(.+)$/i);
+    if (serialMatch) {
+      const parsed = parseUint32Serial(serialMatch[1].trim());
+      if (parsed !== null) {
+        serial = parsed;
+      }
+      continue;
+    }
+
+    if (inSupportedFunctions) {
+      const endMatch = line.match(/^End of supported functions(?:\s+(\d+))?$/i);
+      if (endMatch) {
+        const expectedEndCount = endMatch[1] !== undefined ? Number(endMatch[1]) : null;
+        const countValid =
+          collectedFunctions.length > 0 &&
+          (expectedStartCount === null || expectedStartCount === collectedFunctions.length) &&
+          (expectedEndCount === null || expectedEndCount === collectedFunctions.length);
+        if (countValid) {
+          supportedFunctions = collectedFunctions;
+        }
+        inSupportedFunctions = false;
+        expectedStartCount = null;
+        collectedFunctions = [];
+        continue;
+      }
+
+      if (line.length > 0) {
+        collectedFunctions.push(line.toLowerCase());
+      }
+    }
+  }
+
+  return { serial, supportedFunctions };
+}
+
+/**
+ * @param {bigint} remainingBytes
+ * @param {number} maxPayloadSize
+ * @returns {{ chunkSize: number, nextRemainingBytes: bigint }}
+ */
+export function stepEraseChunk(remainingBytes, maxPayloadSize) {
+  const maxPayload = BigInt(maxPayloadSize);
+  const chunkSize = remainingBytes < maxPayload ? Number(remainingBytes) : maxPayloadSize;
+  return {
+    chunkSize,
+    nextRemainingBytes: remainingBytes - BigInt(chunkSize),
+  };
+}
+
 
 /**
  * Progress callback
@@ -56,6 +173,10 @@ export class Firehose {
     this.cfg = new cfg();
     /** @type {number[]} */
     this.luns = [];
+    /** @type {string} */
+    this.serial = "";
+    /** @type {string[]} */
+    this.supportedFunctions = [];
   }
 
   /**
@@ -118,21 +239,34 @@ export class Firehose {
     await this.cdc.write(new TextEncoder().encode(connectCmd), false);
     let data = await this.waitForData();
     let response = this.xml.getResponse(data);
+    const log = [...this.xml.getLog(data)];
     if (!("MemoryName" in response)) {
       // not reached handler yet
       data = await this.waitForData();
       response = this.xml.getResponse(data);
+      log.push(...this.xml.getLog(data));
     }
     if (response.value !== "ACK") {
       throw new Error("Negative response");
     }
-    const log = this.xml.getLog(data);
     this.#printLogMessages(log);
     if (!log.find((message) => message.includes("Calling handler for configure"))) {
       throw new Error("Failed to configure: handler not called");
     }
     if (!log.find((message) => message.includes("Storage type set to value UFS"))) {
       throw new Error("Failed to configure: storage type not set");
+    }
+    const { serial, supportedFunctions } = parseConfigureLogs(log);
+    if (serial !== null) {
+      this.serial = serial;
+    }
+    if (supportedFunctions !== null) {
+      this.supportedFunctions = supportedFunctions;
+      if (supportedFunctions.includes("erase")) {
+        this.cfg.FastErase = true;
+      } else if (supportedFunctions.includes("program")) {
+        this.cfg.FastErase = false;
+      }
     }
     this.luns = Array.from({ length: this.cfg.maxlun }, (x, i) => i);
     return true;
@@ -267,7 +401,7 @@ export class Firehose {
   /**
    * @param {number} physicalPartitionNumber
    * @param {bigint} startSector
-   * @param {number} numPartitionSectors
+   * @param {number | bigint} numPartitionSectors
    * @returns {Promise<boolean>}
    */
   async cmdErase(physicalPartitionNumber, startSector, numPartitionSectors) {
@@ -285,28 +419,30 @@ export class Firehose {
       return true;
     }
     const rsp = await this.xmlSend(toXml("program", attributes));
-    let bytesToWrite = this.cfg.SECTOR_SIZE_IN_BYTES * numPartitionSectors;
+    const resp = this.xml.getResponse(rsp.data);
+    if (!("value" in resp)) throw "Failed to erase: no return value";
+    if (!rsp.resp || resp.value !== "ACK") throw "Failed to erase: NAK";
+
+    let bytesToWrite = BigInt(this.cfg.SECTOR_SIZE_IN_BYTES) * BigInt(numPartitionSectors);
     const empty = new Uint8Array(this.cfg.MaxPayloadSizeToTargetInBytes).fill(0);
 
-    if (rsp.resp) {
-      while (bytesToWrite > 0) {
-        const wlen = Math.min(bytesToWrite, this.cfg.MaxPayloadSizeToTargetInBytes);
-        await this.cdc.write(empty.slice(0, wlen));
-        bytesToWrite -= wlen;
-        await this.cdc.write(new Uint8Array(0));
-      }
+    while (bytesToWrite > 0n) {
+      const { chunkSize, nextRemainingBytes } = stepEraseChunk(bytesToWrite, this.cfg.MaxPayloadSizeToTargetInBytes);
+      await this.cdc.write(empty.slice(0, chunkSize));
+      bytesToWrite = nextRemainingBytes;
+      await this.cdc.write(new Uint8Array(0));
+    }
 
-      const res = await this.waitForData();
-      const response = this.xml.getResponse(res);
-      this.#printLogMessages(this.xml.getLog(res));
+    const res = await this.waitForData();
+    const response = this.xml.getResponse(res);
+    this.#printLogMessages(this.xml.getLog(res));
 
-      if ("value" in response) {
-        if (response.value !== "ACK") {
-          throw "Failed to erase: NAK";
-        }
-      } else {
-        throw "Failed to erase no return value";
+    if ("value" in response) {
+      if (response.value !== "ACK") {
+        throw "Failed to erase: NAK";
       }
+    } else {
+      throw "Failed to erase no return value";
     }
     return true;
   }

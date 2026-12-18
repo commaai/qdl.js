@@ -37,6 +37,13 @@ export class qdlDevice {
   }
 
   /**
+   * @returns {string}
+   */
+  get serial() {
+    return this.sahara?.serial || this.#firehose?.serial || "";
+  }
+
+  /**
    * @param {usbClass} cdc
    * @returns {Promise<void>}
    */
